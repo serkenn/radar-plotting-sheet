@@ -3,6 +3,7 @@ import { test } from 'node:test';
 
 import { buildModel, chooseRange, chooseScales, chooseSpeedScale, scaleTimeBase, vectorReach, vectorTips } from '../public/js/model.js';
 import { PRESETS } from '../public/js/presets.js';
+import { fmtAspectSum } from '../public/js/format.js';
 import { PRINT_CONTENTS, buildPrintPages } from '../public/js/print.js';
 
 const preset = (id) => PRESETS.find((p) => p.id === id);
@@ -161,4 +162,86 @@ test('a range set by hand is the scale of the whole report, vectors included', (
   assert.ok(sheet.includes('\n12\n'));
   assert.ok(!/\n(24|24kn|20kn)\n/.test(sheet), 'no figures from a 24 scale');
   assert.ok(sheet.includes('他船 035°・21.1kn'), 'the long vector is still drawn');
+});
+
+test('the aspect sum printed in the report is true', () => {
+  // "016.5° −（149° + 180°）" is −312.5°: only with a full turn added does it give +47.5°.
+  const kinds = new Set();
+  for (const course of ['000', '090', '200', '310']) {
+    for (let bearing = 10; bearing < 360; bearing += 45) {
+      const state = {
+        own: { course, speed: '12' },
+        targets: [
+          {
+            obs: [
+              { time: '1000', bearing: String(bearing), range: '8' },
+              { time: '1006', bearing: String(bearing + 2), range: '6.5' },
+            ],
+            avoid: { on: false, time: '', mode: 'cpa', dist: '', side: 'auto' },
+          },
+        ],
+      };
+      const model = buildModel(state);
+      const html = buildPrintPages({ model, range: chooseRange(model, 'auto'), active: 0, step: 5, content: 'report' });
+      const line = visible(html).split('\n').find((text) => text.includes('180°）'));
+      assert.ok(line, `aspect sum for own ${course}, bearing ${bearing}`);
+      const parts = line.match(/^([\d.]+)° −（([\d.]+)° ([+−]) 180°）(?: ([+−]) 360° )?＝ ([+−])([\d.]+)°$/);
+      assert.ok(parts, `aspect sum has the expected form: ${line}`);
+      const [, trueCourse, lastBearing, op, turn, sign, result] = parts;
+      const sum =
+        Number(trueCourse) - (Number(lastBearing) + (op === '+' ? 180 : -180)) + (turn === '+' ? 360 : turn === '−' ? -360 : 0);
+      assert.ok(Math.abs(sum - (sign === '+' ? 1 : -1) * Number(result)) < 0.16, `the sum holds: ${line}`);
+      kinds.add(turn ?? '');
+    }
+  }
+  assert.deepEqual([...kinds].sort(), ['', '+', '−'], 'cases with and without a full turn were all met');
+});
+
+test('a bow crossing that no speed change can produce prints no DCPA', () => {
+  const state = {
+    own: { course: '000', speed: '10' },
+    targets: [
+      {
+        obs: [
+          { time: '1000', bearing: '040', range: '3' },
+          { time: '1006', bearing: '042', range: '2.5' },
+        ],
+        avoid: { on: true, time: '1012', mode: 'bow', dist: '6', side: 'auto' },
+      },
+    ],
+  };
+  const model = buildModel(state);
+  assert.equal(model.targets[0].avoid.speed, null);
+  const seen = visible(buildPrintPages({ model, range: chooseRange(model, 'auto'), active: 0, step: 5, content: 'report' }));
+  assert.ok(seen.includes('変速 なし'));
+  assert.ok(!seen.includes('変速後の DCPA'));
+  assert.ok(visible(build('slow-down', 'report')).includes('変速後の DCPA'), 'a speed change that works still prints it');
+});
+
+test('the aspect sum adds up with the figures as they are printed', () => {
+  const holds = (line) => {
+    const parts = line.match(/^([\d.]+)° −（([\d.]+)° ([+−]) 180°）(?: ([+−]) 360° )?＝ ([+−])([\d.]+)°$/);
+    assert.ok(parts, `expected form: ${line}`);
+    const [, course, bearing, op, turn, sign, result] = parts;
+    const sum = Number(course) - (Number(bearing) + (op === '+' ? 180 : -180)) + (turn === '+' ? 360 : turn === '−' ? -360 : 0);
+    return Math.abs(sum - (sign === '+' ? 1 : -1) * Number(result)) < 0.16;
+  };
+  assert.equal(fmtAspectSum(16.46, 149, 47.46), '016.5° −（149° + 180°） + 360° ＝ +47.5°');
+  assert.equal(fmtAspectSum(300, 60, 60), '300° −（060° + 180°）＝ +60°');
+  assert.equal(fmtAspectSum(350, 200, -30), '350° −（200° − 180°） − 360° ＝ −30°');
+  // a course just short of north prints as 000°: the sum must be done with 0, not with 359.998
+  assert.equal(fmtAspectSum(359.998, 181.5, -1.502), '000° −（181.5° − 180°）＝ −1.5°');
+  assert.equal(fmtAspectSum(359.97, 100, 79.97), '000° −（100° + 180°） + 360° ＝ +80°');
+  // dead astern can come out as +180 or −180: the turn follows the result that is printed
+  assert.ok(holds(fmtAspectSum(200.04, 200, -179.96)));
+  assert.ok(holds(fmtAspectSum(199.96, 200, 179.96)));
+  // every course against every bearing, in steps that include the awkward edges
+  for (let course = 0; course < 360; course += 7.49) {
+    for (let bearing = 0; bearing < 360; bearing += 11.3) {
+      const reciprocal = (bearing + 180) % 360;
+      let diff = (((course - reciprocal) % 360) + 360) % 360;
+      if (diff > 180) diff -= 360;
+      assert.ok(holds(fmtAspectSum(course, bearing, diff)), `course ${course}, bearing ${bearing}`);
+    }
+  }
 });

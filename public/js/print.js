@@ -1,7 +1,7 @@
 // Printable A4 landscape pages: the plotting sheet on the left and three boxes on the
 // right (own ship and observations, results, enlarged speed triangle).
 
-import { fmtAngle, fmtAspect, fmtBearing, fmtNum, fmtTurn, roman } from './format.js';
+import { fmtAspect, fmtAspectSum, fmtBearing, fmtNum, fmtTurn, roman } from './format.js';
 import { STEPS, fitView, fullView, renderScaleBar, renderSheet, trianglePoints } from './render.js';
 import { scaleTimeBase } from './model.js';
 import { formatTime } from './solve.js';
@@ -24,7 +24,6 @@ export const PRINT_CONTENTS = {
 
 const fmtPlain = (value) => String(Math.round(value * 100) / 100);
 const BLANK = '<span class="blank"></span>';
-const signed = (value) => `${value >= 0 ? '+' : '−'}${fmtAngle(Math.abs(value))}`;
 
 function sheetSvg(scene, range, unit, tips = []) {
   const view = fullView(SHEET, SHEET, range, tips);
@@ -99,7 +98,8 @@ function avoidResult(target, multi) {
   const avoid = target.avoid;
   if (!avoid?.ok) return '作図できません';
   const speed = avoid.speed ? `${fmtNum(avoid.speed.speed, 1)} ノット` : 'なし';
-  if (avoid.mode === 'bow') return `変速 ${speed}<small>変速後の DCPA ${fmtNum(avoid.newCpa.dcpa, 2)} 海里</small>`;
+  // the DCPA of the new line means something only when a speed change can produce it
+  if (avoid.mode === 'bow') return avoid.speed ? `変速 ${speed}<small>変速後の DCPA ${fmtNum(avoid.newCpa.dcpa, 2)} 海里</small>` : '変速 なし';
   const courses =
     avoid.courses.map((s) => (multi ? fmtBearing(s.course) : `${fmtBearing(s.course)}（${fmtTurn(s.turn)}）`)).join('／') || 'なし';
   return `変針 ${courses}<small>変速 ${speed}</small>`;
@@ -143,10 +143,7 @@ function resultBox(kind, ctx) {
       'aspect',
       (s) => {
         if (!s.aspect) return '—';
-        const op = s.last.bearing < 180 ? '+' : '−';
-        const formula = multi
-          ? ''
-          : `<small>${fmtBearing(s.true.course)} −（${fmtBearing(s.last.bearing)} ${op} 180°）＝ ${signed(s.aspect.diff)}</small>`;
+        const formula = multi ? '' : `<small>${fmtAspectSum(s.true.course, s.last.bearing, s.aspect.diff)}</small>`;
         return `${fmtAspect(s.aspect)}${formula}`;
       },
     ],
