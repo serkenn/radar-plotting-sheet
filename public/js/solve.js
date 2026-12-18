@@ -168,9 +168,13 @@ export function solveAvoidance(sol, options) {
   if (!(options.distance > 0)) return fail('distance');
   if (!Number.isFinite(options.time)) return fail('time');
 
-  // Put the action time on the same day as the last observation.
+  // The action time is a clock time. Read it as the occurrence within the 6 hours before
+  // the last observation (then it is too early) or else as the next one after it.
+  // Looking back matters around midnight: with plots at 2357 and 0003, "2359" is four
+  // minutes too early, not almost a day later.
   let time = options.time + Math.floor(sol.last.time / DAY) * DAY;
-  if (time < sol.last.time - DAY / 2) time += DAY;
+  if (time - sol.last.time >= 18 * 60) time -= DAY;
+  else if (time - sol.last.time < -6 * 60) time += DAY;
   if (time < sol.last.time) return fail('early');
   const minutesAhead = time - sol.last.time;
   if (minutesAhead >= sol.cpa.tcpaMin) return fail('passed');
@@ -230,13 +234,16 @@ export function solveAvoidance(sol, options) {
       }
     }
 
-    const dcpa = len(foot.point);
+    // In bow mode the foot of the perpendicular can lie behind the action point: the target
+    // is then already opening and is never nearer than she is at the action point itself.
+    const cpaPoint = along > 0 ? foot.point : m3;
+    const dcpa = len(cpaPoint);
     return {
       dir: u,
       relCourse: bearingOf(u),
       courses,
       speed,
-      newCpa: { point: foot.point, dcpa, bearing: dcpa > TINY ? bearingOf(foot.point) : null },
+      newCpa: { point: cpaPoint, dcpa, bearing: dcpa > TINY ? bearingOf(cpaPoint) : null },
     };
   };
 

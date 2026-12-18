@@ -191,3 +191,52 @@ test('invalid input is reported, not thrown', () => {
   assert.equal(parallel.cpa, null);
   assert.equal(solveAvoidance(parallel, { time: parseTime('1012'), mode: 'cpa', distance: 3 }).error, 'static');
 });
+
+test('an action time before the last plot is too early, around midnight as well', () => {
+  const attempt = (plots, time) => {
+    const sol = solveTarget({ course: 40, speed: 15 }, obs(plots));
+    const avoid = solveAvoidance(sol, { time: parseTime(time), mode: 'cpa', distance: 3 });
+    return avoid.ok ? avoid.time - sol.last.time : avoid.error;
+  };
+  // plots either side of midnight
+  const across = [['2357', 85, 12], ['0003', 83.5, 9]];
+  assert.equal(attempt(across, '2359'), 'early');
+  assert.equal(attempt(across, '0001'), 'early');
+  assert.equal(attempt(across, '0009'), 6);
+  // plots before midnight, action after it
+  const before = [['2350', 85, 12], ['2356', 83.5, 9]];
+  assert.equal(attempt(before, '0002'), 6);
+  assert.equal(attempt(before, '2352'), 'early');
+  // plots after midnight, action time from before it
+  const after = [['0001', 85, 12], ['0007', 83.5, 9]];
+  assert.equal(attempt(after, '2359'), 'early');
+  assert.equal(attempt(after, '0013'), 6);
+  // by day nothing changes: an hour earlier is too early, hours later is past the CPA
+  const day = [['1000', 85, 12], ['1006', 83.5, 9]];
+  assert.equal(attempt(day, '0900'), 'early');
+  assert.equal(attempt(day, '1012'), 6);
+  assert.equal(attempt(day, '2300'), 'passed');
+});
+
+test('bow crossing: the DCPA after the speed change is the nearest the target really comes', () => {
+  // Slowing down lets this target cross 6.6 miles ahead. At the action point she is already
+  // opening: the foot of the perpendicular on the new line lies behind her and is never
+  // reached, so the nearest she comes is her range at the action point.
+  const own = { course: 110, speed: 17 };
+  const sol = solveTarget(own, obs([['1000', 103.2, 7.2], ['1006', 105.5, 6.7]]));
+  const avoid = solveAvoidance(sol, { time: parseTime('1012'), mode: 'bow', distance: 6.6 });
+  assert.ok(avoid.ok);
+  assert.equal(avoid.speed.change, 'slower');
+  near(avoid.speed.speed, 5.88, 0.01);
+  // follow the relative motion after the speed change, from the action point on
+  const slowed = vec(own.course, avoid.speed.speed);
+  const rel = { x: sol.true.vel.x - slowed.x, y: sol.true.vel.y - slowed.y };
+  let nearest = Infinity;
+  for (let minutes = 0; minutes <= 180; minutes += 0.05) {
+    nearest = Math.min(nearest, len({ x: avoid.m3.x + (rel.x * minutes) / 60, y: avoid.m3.y + (rel.y * minutes) / 60 }));
+  }
+  near(avoid.newCpa.dcpa, nearest, 1e-6);
+  near(avoid.newCpa.dcpa, len(avoid.m3), 1e-9);
+  near(avoid.newCpa.dcpa, 6.21, 0.01);
+  near(avoid.newCpa.bearing, bearingOf(avoid.m3), 1e-9);
+});
