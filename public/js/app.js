@@ -1,12 +1,12 @@
 // Form state, results table, step control and zoom for the plotting sheet.
 
-import { fmtAngle, fmtAspect, fmtBearing, fmtNum, fmtTurn, roman } from './format.js';
+import { fmtAspect, fmtAspectSum, fmtBearing, fmtNum, fmtTurn, roman } from './format.js';
 import { bearingOf, len } from './geometry.js';
 import { buildModel, chooseScales, scaleTimeBase, vectorReach, vectorTips } from './model.js';
 import { PRESETS, emptyTarget } from './presets.js';
 import { buildPrintPages } from './print.js';
 import { STEPS, fitView, fullView, renderSheet, trianglePoints } from './render.js';
-import { formatTime, toHalfWidth } from './solve.js';
+import { formatTime, parseNumber, parseTime, toHalfWidth } from './solve.js';
 
 const MAX_TARGETS = 3;
 const MAX_OBS = 4;
@@ -99,7 +99,8 @@ const state = {
   targets: [emptyTarget()],
   active: 0,
   range: 'auto',
-  step: LAST_STEP,
+  step: LAST_STEP, // the step shown
+  wanted: LAST_STEP, // the step asked for; the avoidance step is not always available
   method: 'distance',
   speedScale: 'auto',
 };
@@ -122,6 +123,7 @@ function loadPreset(preset) {
   state.active = 0;
   state.range = 'auto';
   state.step = LAST_STEP;
+  state.wanted = LAST_STEP;
   resetZoom();
 }
 
@@ -131,6 +133,7 @@ function clearAll() {
   state.active = 0;
   state.range = 'auto';
   state.step = LAST_STEP;
+  state.wanted = LAST_STEP;
   resetZoom();
 }
 
@@ -148,25 +151,30 @@ function resolve(path) {
 }
 
 const cleanField = (text) => toHalfWidth(text).replace(/[^0-9.:-]/g, '').slice(0, 8);
+// For the link: a field the page cannot read is not passed on as whatever digits it holds
+// ("9,5" must not become 95). It is written as "-", which stays unreadable, so the link
+// shows the same error as the screen instead of a different value or a dropped entry.
+const numField = (text) => (Number.isFinite(parseNumber(text)) ? cleanField(text) : text.trim() ? '-' : '');
+const timeField = (text) => (parseTime(text) !== null ? cleanField(text) : text.trim() ? '-' : '');
 
 function encodeState() {
   const params = new URLSearchParams();
-  params.set('o', [state.own.course, state.own.speed].map(cleanField).join(','));
+  params.set('o', [state.own.course, state.own.speed].map(numField).join(','));
   params.set(
     't',
     state.targets
-      .map((t) => t.obs.map((o) => [o.time, o.bearing, o.range].map(cleanField).join(',')).join(';'))
+      .map((t) => t.obs.map((o) => [timeField(o.time), numField(o.bearing), numField(o.range)].join(',')).join(';'))
       .join('|'),
   );
   params.set(
     'a',
     state.targets
-      .map((t) => [t.avoid.on ? 1 : 0, cleanField(t.avoid.time), t.avoid.mode, cleanField(t.avoid.dist), t.avoid.side].join(','))
+      .map((t) => [t.avoid.on ? 1 : 0, timeField(t.avoid.time), t.avoid.mode, numField(t.avoid.dist), t.avoid.side].join(','))
       .join('|'),
   );
   if (state.range !== 'auto') params.set('r', state.range);
   if (state.active) params.set('k', String(state.active));
-  if (state.step !== LAST_STEP) params.set('s', String(state.step));
+  if (state.wanted !== LAST_STEP) params.set('s', String(state.wanted));
   if (state.method === 'speed') params.set('v', '1');
   if (state.speedScale !== 'auto') params.set('vs', state.speedScale);
   return params.toString();
@@ -211,7 +219,8 @@ function decodeState(hash) {
   state.targets = targets;
   state.active = int(params.get('k'), 0, targets.length - 1, 0);
   state.range = RANGE_CHOICES.includes(params.get('r')) ? params.get('r') : 'auto';
-  state.step = int(params.get('s'), 0, LAST_STEP, LAST_STEP);
+  state.wanted = int(params.get('s'), 0, LAST_STEP, LAST_STEP);
+  state.step = state.wanted;
   state.method = params.get('v') === '1' ? 'speed' : 'distance';
   state.speedScale = SCALE_CHOICES.includes(params.get('vs')) ? params.get('vs') : 'auto';
   resetZoom();
@@ -287,7 +296,6 @@ function queueDraw() {
 // ---------------------------------------------------------------- results
 
 const row = (label, value) => `<tr><th scope="row">${label}</th><td>${value}</td></tr>`;
-const signed = (value) => `${value >= 0 ? '+' : '−'}${fmtAngle(Math.abs(value))}`;
 
 function resultRows(target) {
   const { sol, avoid } = target;
@@ -314,7 +322,8 @@ function resultRows(target) {
         ? `<b>${formatTime(sol.cpa.time)}</b><small>最後の観測の ${fmtNum(sol.cpa.tcpaMin, 1)} 分後</small>`
         : `<b>通過済み</b><small>最後の観測の ${fmtNum(-sol.cpa.tcpaMin, 1)} 分前</small>`,
     );
-    if (sol.bow && sol.cpa.bearing !== null && state.step >= STEPS.indexOf('cpa')) {
+    // A crossing more than 12 hours ahead (a nearly parallel track) is not worth a row.
+    if (sol.bow && sol.bow.tMin <= 12 * 60 && sol.cpa.bearing !== null && state.step >= STEPS.indexOf('cpa')) {
       const where = sol.bow.range >= 0 ? '船首方向' : '船尾方向';
       rows.push(
         row(
@@ -354,7 +363,6 @@ function resultRows(target) {
     gate('aspect', 'アスペクト', () => {
       const a = sol.aspect;
       const colour = a.side === 'R' ? 'port' : a.side === 'G' ? 'stbd' : '';
-      const op = sol.last.bearing < 180 ? '+' : '−';
       const reason =
         a.side === 'R'
           ? '＋なので左舷が見える（R）'
@@ -365,7 +373,7 @@ function resultRows(target) {
               : '正船尾を見せて遠ざかる';
       return (
         `<b class="${colour}">${fmtAspect(a)}</b>` +
-        `<small>${fmtBearing(sol.true.course)} −（${fmtBearing(sol.last.bearing)} ${op} 180°）＝ ${signed(a.diff)}。${reason}</small>` +
+        `<small>${fmtAspectSum(sol.true.course, sol.last.bearing, a.diff)}。${reason}</small>` +
         `<small>他船から見た自船の方位は ${fmtBearing(a.reciprocal)}</small>`
       );
     });
@@ -402,7 +410,8 @@ function resultRows(target) {
       }
       rows.push(row('変速（針路はそのまま）', speedText));
       if (avoid.mode === 'bow') {
-        rows.push(row('変速後の DCPA', `<b>${fmtNum(avoid.newCpa.dcpa, 2)} 海里</b>`));
+        // the DCPA of the new line means something only when a speed change can produce it
+        if (avoid.speed) rows.push(row('変速後の DCPA', `<b>${fmtNum(avoid.newCpa.dcpa, 2)} 海里</b>`));
       } else if (avoid.alreadyClear) {
         rows.push(row('メモ', 'このまま進んでも、DCPA は指定した距離以上あります。'));
       }
@@ -484,12 +493,24 @@ const maxStep = () => (activeTarget().avoid.on ? LAST_STEP : AVOID_STEP - 1);
 
 function renderSteps() {
   const limit = maxStep();
-  if (state.step > limit) state.step = limit;
-  stepTabs.innerHTML = STEP_INFO.map((info, i) => {
-    const locked = i > limit;
-    const cls = [i === state.step ? 'on' : '', i < state.step ? 'done' : ''].join(' ').trim();
-    return `<li><button type="button" data-step="${i}" class="${cls}"${locked ? ' disabled' : ''}${i === state.step ? ' aria-current="step"' : ''}><span class="num">${i + 1}</span><span class="name">${info.title}</span></button></li>`;
-  }).join('');
+  // The step asked for is kept: it comes back when the avoidance step is available again
+  // (after a visit to a target without avoidance, or when the box is ticked again).
+  state.step = Math.min(state.wanted, limit);
+  // The buttons are made once and only updated afterwards. Replacing them here would
+  // swallow a click in progress: the change event of an edited field arrives between
+  // the mousedown and the mouseup on a step button.
+  if (!stepTabs.children.length) {
+    stepTabs.innerHTML = STEP_INFO.map(
+      (info, i) =>
+        `<li><button type="button" data-step="${i}"><span class="num">${i + 1}</span><span class="name">${info.title}</span></button></li>`,
+    ).join('');
+  }
+  [...stepTabs.querySelectorAll('button')].forEach((button, i) => {
+    button.className = [i === state.step ? 'on' : '', i < state.step ? 'done' : ''].join(' ').trim();
+    button.disabled = i > limit;
+    if (i === state.step) button.setAttribute('aria-current', 'step');
+    else button.removeAttribute('aria-current');
+  });
   const avoid = activeTarget().avoid;
   let text = STEP_INFO[state.step].text;
   if (state.step === STEPS.indexOf('triangle')) {
@@ -568,9 +589,16 @@ function zoomToTriangle() {
   queueDraw();
 }
 
+/**
+ * Pointer position in viewBox units. Not simply the pixels inside the svg box: that box is
+ * a little smaller than the viewBox (the frame's border), and the difference would move
+ * the point under the pointer further away with every step of zoom.
+ */
 function localPoint(event) {
-  const box = sheetSvg.getBoundingClientRect();
-  return { x: event.clientX - box.left, y: event.clientY - box.top };
+  const matrix = sheetSvg.getScreenCTM();
+  if (!matrix) return { x: 0, y: 0 };
+  const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse());
+  return { x: p.x, y: p.y };
 }
 
 const pointers = new Map();
@@ -736,7 +764,9 @@ function bindForm() {
 
 function bindSteps() {
   const go = (step) => {
-    state.step = Math.min(maxStep(), Math.max(0, step));
+    const next = Math.min(maxStep(), Math.max(0, step));
+    // a click on the step already shown changes nothing, the step asked for included
+    if (next !== state.step) state.wanted = next;
     refresh();
   };
   stepTabs.addEventListener('click', (event) => {

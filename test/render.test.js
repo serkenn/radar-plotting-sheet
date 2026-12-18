@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { cross, len, sub, vec } from '../public/js/geometry.js';
 import { buildModel, chooseRange, chooseScales, chooseSpeedScale } from '../public/js/model.js';
 import { PRESETS } from '../public/js/presets.js';
-import { STEPS, fullView, renderSheet, trianglePoints } from '../public/js/render.js';
+import { STEPS, fitView, fullView, renderSheet, trianglePoints } from '../public/js/render.js';
 
 const visible = (markup) => markup.replace(/<[^>]*>/g, '\n');
 
@@ -122,4 +122,115 @@ test('the triangle-only view carries its speed rings out as far as the vectors',
     renderSheet(fullView(600, 600, 12, [{ x: 0, y: 25 }]), { ...scene, range: 12, knotsPerMile: 1, extent: 25, detail: true }),
   );
   assert.ok(seen.includes('\n24kn\n'), 'rings beyond the range are figured too');
+});
+
+const single = (own, plots, avoid) => ({
+  own,
+  targets: [{ obs: plots.map(([time, bearing, range]) => ({ time, bearing, range })), avoid: { on: true, side: 'auto', ...avoid } }],
+});
+
+function sceneOf(state, method = 'distance') {
+  const model = buildModel(state);
+  const range = chooseRange(model, 'auto');
+  const scene = {
+    range,
+    step: STEPS.length - 1,
+    own: model.own,
+    targets: model.targets.map((t) => ({ index: t.index, sol: t.sol, avoid: t.avoid, active: t.index === 0 })),
+    loose: [],
+    multi: false,
+    method,
+    knotsPerMile: chooseSpeedScale(model, range),
+  };
+  return { model, range, scene, front: model.targets[0] };
+}
+
+test('the enlarged triangle keeps its labels at the avoidance step', () => {
+  // Fitted to the whole circle of own ship's run, the triangle itself is small in this view.
+  const { scene, front } = sceneOf(
+    single({ course: '090', speed: '14' }, [['1000', '150', '11'], ['1006', '149', '9']], { time: '1012', mode: 'cpa', dist: '3' }),
+  );
+  const view = fitView(370, 370, trianglePoints(front.sol, front.avoid, 'distance', 1), 74);
+  const seen = visible(renderSheet(view, { ...scene, detail: true }));
+  for (const text of ['自船 090°・14.0kn', '他船 016.5°・18.9kn', '新針路 140°', '新針路 025.6°', '新速力 7.6kn']) {
+    assert.ok(seen.includes(text), `enlarged view should carry "${text}"`);
+  }
+});
+
+test('a far-fetched new speed does not shrink the enlarged triangle', () => {
+  const state = structuredClone(PRESETS.find((p) => p.id === 'crossing'));
+  state.targets[0].avoid.side = 'opposite';
+  const { sol, avoid } = buildModel(state).targets[0];
+  // the view stops at 2.5 times the longer of the two vectors
+  const cap = 2.5 * Math.max(sol.own.speed, sol.true.speed);
+  assert.ok(avoid.speed.speed > cap, 'the speed change asked for is out of reach');
+  for (const method of ['distance', 'speed']) {
+    const points = trianglePoints(sol, avoid, method, 1);
+    const start = method === 'speed' ? { x: 0, y: 0 } : sol.e;
+    const unitRun = method === 'speed' ? 1 : sol.hours;
+    const furthest = Math.max(...points.map((p) => len(sub(p, start))));
+    assert.ok(furthest <= cap * unitRun + 1e-9, `${method}: the view stops at the cap`);
+    // the mark itself lies beyond the picture, so its label is not drawn as a scrap at the edge
+    const { scene } = sceneOf(state, method);
+    const seen = visible(renderSheet(fitView(370, 370, points, 74), { ...scene, detail: true }));
+    assert.ok(!seen.includes('新速力'), `${method}: no label for a mark outside the picture`);
+  }
+});
+
+test('with own ship stopped the new speed is still inside the enlarged view', () => {
+  // No course change can help a ship that is not moving; the answer is a speed.
+  const state = single({ course: '000', speed: '0' }, [['1000', '090', '6'], ['1006', '090', '5']], { time: '1012', mode: 'cpa', dist: '3', side: 'opposite' });
+  for (const method of ['distance', 'speed']) {
+    const { scene, front } = sceneOf(state, method);
+    assert.ok(front.avoid.ok);
+    assert.equal(front.avoid.courses.length, 0);
+    assert.ok(front.avoid.speed.speed > 5 && front.avoid.speed.speed < 2.5 * front.sol.true.speed);
+    const view = fitView(370, 370, trianglePoints(front.sol, front.avoid, method, 1), 74);
+    const markup = renderSheet(view, { ...scene, detail: true });
+    // the new-speed mark is the hollow ring of this radius (the action point has a larger one)
+    const radius = method === 'speed' ? '4' : '3.6';
+    const mark = markup.match(new RegExp(`<circle class="ln hollow avoid" cx="([\\d.-]+)" cy="([\\d.-]+)" r="${radius}"/>`));
+    assert.ok(mark, `${method}: the new-speed mark is drawn`);
+    const [x, y] = [Number(mark[1]), Number(mark[2])];
+    assert.ok(x >= 0 && x <= 370 && y >= 0 && y <= 370, `${method}: the mark is inside the picture (${x}, ${y})`);
+  }
+});
+
+test('a bow crossing that no speed change can produce shows no DCPA', () => {
+  const { scene, range, front } = sceneOf(
+    single({ course: '000', speed: '10' }, [['1000', '040', '3'], ['1006', '042', '2.5']], { time: '1012', mode: 'bow', dist: '6' }),
+  );
+  assert.ok(front.avoid.ok);
+  assert.equal(front.avoid.speed, null);
+  const seen = visible(renderSheet(fullView(900, 900, range), scene));
+  assert.ok(seen.includes('船首方向 6海里'), 'the wanted crossing point is still drawn');
+  assert.ok(!/DCPA \d/.test(seen), 'no DCPA of a line that cannot be produced');
+  // with a speed change that works, the DCPA is there
+  const works = sceneOf(PRESETS.find((p) => p.id === 'slow-down'));
+  assert.ok(works.front.avoid.speed);
+  assert.ok(/DCPA \d/.test(visible(renderSheet(fullView(900, 900, works.range), works.scene))));
+});
+
+test('figures on the speed rings keep apart when the range is small', () => {
+  const state = PRESETS.find((p) => p.id === 'crossing');
+  const model = buildModel(state);
+  const { sol, avoid } = model.targets[0];
+  const scene = {
+    range: 3,
+    step: STEPS.length - 1,
+    own: model.own,
+    targets: model.targets.map((t) => ({ index: t.index, sol: t.sol, avoid: t.avoid, active: true })),
+    loose: [],
+    multi: false,
+    method: 'speed',
+    knotsPerMile: 1,
+    extent: 35,
+    detail: true,
+  };
+  const view = fitView(370, 370, trianglePoints(sol, avoid, 'speed', 1), 74);
+  const figures = visible(renderSheet(view, scene)).split('\n').filter((text) => /^\d+(\.\d+)?kn$/.test(text));
+  assert.ok(figures.length >= 3, 'the rings are still figured');
+  const values = figures.map((text) => Number.parseFloat(text)).sort((a, b) => a - b);
+  const gaps = values.slice(1).map((value, i) => (value - values[i]) * view.ppm);
+  assert.ok(Math.min(...gaps) >= 14 - 1e-6, `figured rings are at least 14 px apart (${Math.min(...gaps).toFixed(1)})`);
 });

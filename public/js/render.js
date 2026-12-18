@@ -72,13 +72,16 @@ export function fitView(width, height, points, pad = 58) {
  * @param {number} knotsPerMile scale of the speed vectors (speed method only)
  */
 export function trianglePoints(sol, avoid, method = 'distance', knotsPerMile = 1) {
+  // A far-fetched new speed would shrink everything else, so it is capped for the view:
+  // at 2.5 times the longer of the two vectors (own speed alone would leave no room at
+  // all for the answer when own ship is stopped or slow).
+  const speedCap = 2.5 * Math.max(sol.own.speed, sol.true.speed);
   if (method === 'speed') {
     const radius = sol.own.speed / knotsPerMile;
     const points = [ORIGIN, scale(sol.own.vel, 1 / knotsPerMile), scale(sol.true.vel, 1 / knotsPerMile)];
     if (avoid?.ok) {
       for (const s of avoid.courses) points.push(vec(s.course, radius));
-      // a far-fetched speed would shrink everything else, so it is capped for the view
-      if (avoid.speed) points.push(vec(sol.own.course, Math.min(avoid.speed.speed, sol.own.speed * 2.5) / knotsPerMile));
+      if (avoid.speed) points.push(vec(sol.own.course, Math.min(avoid.speed.speed, speedCap) / knotsPerMile));
     }
     return points;
   }
@@ -87,7 +90,7 @@ export function trianglePoints(sol, avoid, method = 'distance', knotsPerMile = 1
     const { centre, radius } = avoid.circle;
     points.push({ x: centre.x - radius, y: centre.y - radius }, { x: centre.x + radius, y: centre.y + radius });
     for (const s of avoid.courses) points.push(s.point);
-    if (avoid.speed) points.push(avoid.speed.point);
+    if (avoid.speed) points.push(add(sol.e, vec(sol.own.course, Math.min(avoid.speed.speed, speedCap) * sol.hours)));
   }
   return points;
 }
@@ -127,6 +130,12 @@ class Pen {
   /** Miles to pixels. */
   px(miles) {
     return miles * this.view.ppm;
+  }
+
+  /** Whether a point lies inside the picture. */
+  shows(p) {
+    const [x, y] = this.xy(p);
+    return x >= 0 && x <= this.view.w && y >= 0 && y <= this.view.h;
   }
 
   /** World point moved by a distance in pixels along a bearing. */
@@ -326,7 +335,11 @@ function drawSheet(pen, range, detail, knots = null, extent = range) {
   // sets are told apart by their units. Where the triangle is shown alone, the rings
   // are figured in knots only.
   const ownScale = Boolean(knots) && knots !== 1;
-  for (let i = 2; i <= rings; i += 2) {
+  // Where the triangle is shown alone the rings can be many and close together (a small
+  // range set by hand): figure only rings that are at least 14 px apart.
+  let every = 2;
+  if (detail && knots) while (pen.px(every * minor) < 14 && every < rings) every *= 2;
+  for (let i = every; i <= rings; i += every) {
     if (!(detail && knots)) {
       const [x, y] = pen.xy(vec(180, i * minor));
       const unit = ownScale && i === 12 ? '海里' : '';
@@ -379,8 +392,13 @@ function drawDistanceTriangle(pen, target, scene, avoidShown) {
     const d = sub(p, centroid);
     return len(d) < 1e-9 ? 0 : bearingOf(d);
   };
-  // Vector labels need room; on the full sheet they are left to the enlarged view.
-  const roomy = active && pen.px(Math.max(len(sol.own.disp), len(sol.true.disp), len(sol.disp))) >= 150;
+  // Vector labels need room; on the full sheet they are left to the enlarged view, which
+  // therefore carries them whatever its size. At the avoidance step that view has to fit
+  // the whole circle of own ship's run, so the triangle itself is small there: a label
+  // that then finds no free place is left out rather than drawn over another one.
+  const big = pen.px(Math.max(len(sol.own.disp), len(sol.true.disp), len(sol.disp))) >= 150;
+  const roomy = active && (Boolean(scene.detail) || big);
+  const spare = !big;
 
   pen.arrow(sol.e, sol.first.p, 'own');
   if (sol.true.course !== null) pen.arrow(sol.e, sol.last.p, 'tgt');
@@ -388,10 +406,10 @@ function drawDistanceTriangle(pen, target, scene, avoidShown) {
   if (active) pen.text(sol.e, 'e', 'ink', outward(sol.e), 9);
   if (roomy) {
     const ownMid = mid(sol.e, sol.first.p);
-    pen.text(ownMid, `自船 ${fmtBearing(sol.own.course)}・${fmtNum(sol.own.speed)}kn`, 'own', outward(ownMid), 9);
+    pen.text(ownMid, `自船 ${fmtBearing(sol.own.course)}・${fmtNum(sol.own.speed)}kn`, 'own', outward(ownMid), 9, spare);
     if (sol.true.course !== null) {
       const tgtAt = add(sol.e, scale(sub(sol.last.p, sol.e), 0.3));
-      pen.text(tgtAt, `他船 ${fmtBearing(sol.true.course)}・${fmtNum(sol.true.speed)}kn`, 'tgt', outward(tgtAt), 9);
+      pen.text(tgtAt, `他船 ${fmtBearing(sol.true.course)}・${fmtNum(sol.true.speed)}kn`, 'tgt', outward(tgtAt), 9, spare);
     }
   }
   if (!avoidShown) return;
@@ -408,13 +426,14 @@ function drawDistanceTriangle(pen, target, scene, avoidShown) {
   avoid.courses.forEach((s) => {
     pen.arrow(sol.e, s.point, 'own dash', 8);
     pen.dot(s.point, 'avoid', 3.2);
-    if (roomy) pen.text(s.point, `新針路 ${fmtBearing(s.course)}`, 'avoid', outward(s.point), 10);
+    if (roomy) pen.text(s.point, `新針路 ${fmtBearing(s.course)}`, 'avoid', outward(s.point), 10, spare);
   });
   if (avoid.speed) {
     pen.ring(avoid.speed.point, 'avoid', 3.6);
-    if (roomy) {
+    // a mark beyond the edge of the picture (a far-fetched speed) would only show a scrap of its label
+    if (roomy && pen.shows(avoid.speed.point)) {
       const lastIsLeft = dot(vec(sol.own.course - 90, 1), sub(sol.last.p, sol.e)) > 0;
-      pen.text(avoid.speed.point, `新速力 ${fmtNum(avoid.speed.speed)}kn`, 'avoid', sol.own.course + (lastIsLeft ? 90 : -90), 10);
+      pen.text(avoid.speed.point, `新速力 ${fmtNum(avoid.speed.speed)}kn`, 'avoid', sol.own.course + (lastIsLeft ? 90 : -90), 10, spare);
     }
   }
 }
@@ -472,7 +491,8 @@ function drawSpeedTriangle(pen, target, scene, avoidShown) {
   const reach = Math.min(scene.range * 2.5, furthest + scene.range * 0.15);
   const far = add(tgt, scale(back, reach));
   pen.line(tgt, far, 'avoid thin dash');
-  pen.chevrons(tgt, far, 2, 'avoid', 0.42);
+  // the marks point the way of the new relative motion, like those on the line they are paired with
+  pen.chevrons(far, tgt, 2, 'avoid', 0.58);
 
   // course only: the tip stays on the circle of own speed
   if (avoid.mode === 'cpa') pen.circle(ORIGIN, radius, 'own thin dots');
@@ -485,7 +505,7 @@ function drawSpeedTriangle(pen, target, scene, avoidShown) {
   if (speedTip) {
     if (avoid.speed.speed > sol.own.speed) pen.line(own, speedTip, 'own thin dash');
     pen.ring(speedTip, 'avoid', 4);
-    if (roomy) {
+    if (roomy && pen.shows(speedTip)) {
       const targetOnLeft = dot(vec(sol.own.course - 90, 1), tgt) > 0;
       pen.text(speedTip, `新速力 ${fmtNum(avoid.speed.speed)}kn`, 'avoid', sol.own.course + (targetOnLeft ? 90 : -90), 10);
     }
@@ -599,15 +619,18 @@ function drawTarget(pen, target, scene) {
       pen.dot(avoid.tangentPoint, 'avoid', 3);
       pen.text(avoid.tangentPoint, compact ? `${fmtRange(avoid.distance)}海里` : `CPA ${fmtRange(avoid.distance)}海里`, 'avoid', bearingOf(avoid.tangentPoint), 10);
     } else {
-      pen.line(ORIGIN, avoid.newCpa.point, 'avoid thin');
+      if (avoid.speed) pen.line(ORIGIN, avoid.newCpa.point, 'avoid thin');
       pen.arrow(avoid.m3, avoid.pass, 'avoid bold');
       if (exit) pen.line(avoid.pass, exit, 'avoid dash');
       pen.dot(avoid.pass, 'avoid', 3.4);
       // label on the side of the heading line away from the approaching target
       const targetOnLeft = dot(vec(sol.own.course - 90, 1), avoid.m3) > 0;
       pen.text(avoid.pass, `船首方向 ${fmtRange(avoid.distance)}海里`, 'avoid', sol.own.course + (targetOnLeft ? 90 : -90), 10);
-      pen.dot(avoid.newCpa.point, 'avoid', 3);
-      pen.text(avoid.newCpa.point, `DCPA ${fmtNum(avoid.newCpa.dcpa, 2)}海里`, 'avoid', avoid.newCpa.bearing ?? avoid.relCourse + 90, 10);
+      // the DCPA of this line means something only when a speed change can produce it
+      if (avoid.speed) {
+        pen.dot(avoid.newCpa.point, 'avoid', 3);
+        pen.text(avoid.newCpa.point, `DCPA ${fmtNum(avoid.newCpa.dcpa, 2)}海里`, 'avoid', avoid.newCpa.bearing ?? avoid.relCourse + 90, 10);
+      }
     }
     // two marks on the new line and on its transferred copy in the speed-vector triangle
     if (speedMethod) pen.chevrons(avoid.m3, aim, 2, 'avoid');
